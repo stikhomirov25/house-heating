@@ -1,0 +1,7 @@
+cancel_pause:
+  name: Отменить паузу
+  description: Снять общую ручную паузу и возобновить управление по текущим температурам без изменения уставок.
+  target:
+    entity:
+      integration: house_heating
+      domain: climate

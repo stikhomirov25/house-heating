@@ -7,6 +7,24 @@ cards:
       {% if p %}**Климат дома · пауза до {{ as_local(as_datetime(p)).strftime('%H:%M') }}**
       {% elif not state_attr(e, 'control_active') %}**Для запуска задайте температуру всего дома.**
       {% else %}**Климат дома**{% endif %}
+  - type: custom:button-card
+    entity: climate.house_heating_home
+    name: Отменить паузу
+    icon: mdi:play-circle-outline
+    show_state: false
+    layout: icon_name
+    tap_action:
+      action: call-service
+      service: house_heating.cancel_pause
+      service_data:
+        entity_id: climate.house_heating_home
+    styles:
+      card:
+        - display: "[[[ return entity?.attributes?.pause_until ? 'flex' : 'none'; ]]]"
+        - border-radius: 16px
+        - padding: 12px
+      icon:
+        - width: 28px
   - type: thermostat
     entity: climate.house_heating_home
   - type: grid

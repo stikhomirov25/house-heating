@@ -8,6 +8,7 @@ from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import Context, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
@@ -19,6 +20,9 @@ FLOOR_TARGET_C = 33.0
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        "cancel_pause", {}, "async_cancel_pause"
+    )
     control = Controller(hass, entry.data, entry.entry_id)
     control.hysteresis = entry.options.get("hysteresis", HYSTERESIS_C)
     saved = await control.store.async_load() or {}
@@ -279,6 +283,12 @@ class Thermostat(ClimateEntity):
     async def async_set_hvac_mode(self, hvac_mode):
         if hvac_mode != HVACMode.HEAT:
             raise HomeAssistantError("Поддерживается только отопление")
+
+    async def async_cancel_pause(self):
+        """Resume automatic control without changing targets or activation."""
+        self.control.pause_until = 0
+        self.control.save()
+        self.control.update()
 
     async def async_set_temperature(self, **kwargs):
         target = float(kwargs[ATTR_TEMPERATURE])
