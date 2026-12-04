@@ -16,7 +16,6 @@ from .zones import Room, GROUPS, GROUP_NAMES, average, demands, outputs, HYSTERE
 
 _LOG = logging.getLogger(__name__)
 INVALID = {"unavailable", "unknown"}
-FLOOR_TARGET_C = 33.0
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -187,20 +186,11 @@ class Controller:
                 mode = "heat_cool"
             if mode not in modes:
                 raise ValueError(f"Устройство не поддерживает режим {mode}")
-            floor_target = None
-            if on and not radiator:
-                # Climate service temperatures use Home Assistant's display unit.
-                floor_target = FLOOR_TARGET_C
-                if self.hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT:
-                    floor_target = round(FLOOR_TARGET_C * 9 / 5 + 32, 1)
-                if not state.attributes.get("min_temp", -math.inf) <= floor_target <= state.attributes.get("max_temp", math.inf):
-                    raise ValueError("33 °C вне допустимого диапазона уставок регулятора пола")
+            # Floor thermostats retain the target selected in HA or on the device.
+            # The room controller only switches their HVAC mode.
             if state.state != mode:
                 service = "set_hvac_mode"
                 data["hvac_mode"] = mode
-            elif floor_target is not None and state.attributes.get("temperature") != floor_target:
-                service = "set_temperature"
-                data["temperature"] = floor_target
             elif radiator and mode == "heat":
                 target = state.attributes.get("max_temp" if on else "min_temp")
                 if target is None:
