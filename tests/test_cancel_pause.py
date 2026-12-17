@@ -35,6 +35,9 @@ Controller, Thermostat = NAMESPACE["Controller"], NAMESPACE["Thermostat"]
 class CancelPauseTests(unittest.IsolatedAsyncioTestCase):
     def controller(self, active=True):
         control = Controller.__new__(Controller)
+        control.idle_checks = {}
+        control.schedule_skip = ""
+        control.deferred_step = ""
         control.active = active
         control.pause_until = time.time() + 1800
         control.closed = False

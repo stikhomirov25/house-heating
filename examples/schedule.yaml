@@ -1,0 +1,97 @@
+alias: Климат — ежедневное расписание
+description: >-
+  В 07:30 весь дом 19 °C по будням и 26 °C по выходным.
+  Прогрев до 26 °C в 16:00 при температуре ниже −1 °C или без показаний,
+  иначе в 17:00. Детский санузел 24 °C в 17:01 и 22:31.
+  Первый этаж 19 °C в 22:30 и 26 °C в 05:00. Поддерживает разовый пропуск.
+triggers:
+  - trigger: time
+    at: "05:00:00"
+    id: floor1_morning
+  - trigger: time
+    at: "07:30:00"
+    id: home_morning
+  - trigger: time
+    at: "16:00:00"
+    id: home_preheat
+  - trigger: time
+    at: "17:00:00"
+    id: home_later
+  - trigger: time
+    at: "17:01:00"
+    id: child_bath_evening
+  - trigger: time
+    at: "22:30:00"
+    id: floor1_night
+  - trigger: time
+    at: "22:31:00"
+    id: child_bath_night
+conditions: []
+actions:
+  - condition: template
+    value_template: "{{ trigger is defined and trigger.platform == 'time' }}"
+  - variables:
+      home: climate.house_heating_home
+      step: "{{ 'home_preheat' if trigger.id == 'home_later' else trigger.id }}"
+      event_key: "{{ trigger.now.strftime('%Y-%m-%d') ~ '/' ~ step }}"
+  - if:
+      - condition: trigger
+        id: home_later
+    then:
+      - condition: template
+        value_template: "{{ state_attr(home, 'deferred_step') == event_key }}"
+  - if:
+      - condition: trigger
+        id: home_preheat
+      - condition: template
+        value_template: >-
+          {% set t = states('sensor.outdoor_temperature') %}
+          {{ is_number(t) and t | float(-2) >= -1 }}
+    then:
+      - action: house_heating.defer_schedule_step
+        target:
+          entity_id: climate.house_heating_home
+        data:
+          event_key: "{{ event_key }}"
+      - stop: Прогрев перенесён на 17:00
+  - if:
+      - condition: template
+        value_template: "{{ state_attr(home, 'schedule_skip') == event_key }}"
+    then:
+      - action: house_heating.set_schedule_skip
+        target:
+          entity_id: climate.house_heating_home
+        data:
+          event_key: ""
+      - stop: Однократный пропуск по кнопке
+  - choose:
+      - conditions: "{{ step == 'home_morning' }}"
+        sequence:
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.house_heating_home
+            data:
+              temperature: "{{ 19 if trigger.now.weekday() < 5 else 26 }}"
+      - conditions: "{{ step == 'home_preheat' }}"
+        sequence:
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.house_heating_home
+            data:
+              temperature: 26
+      - conditions: "{{ step in ['child_bath_evening', 'child_bath_night'] }}"
+        sequence:
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.house_heating_room_8
+            data:
+              temperature: 24
+      - conditions: "{{ step in ['floor1_morning', 'floor1_night'] }}"
+        sequence:
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.house_heating_floor1
+            data:
+              temperature: "{{ 26 if step == 'floor1_morning' else 19 }}"
+mode: queued
+max: 5

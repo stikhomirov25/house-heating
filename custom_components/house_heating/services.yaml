@@ -5,3 +5,33 @@ cancel_pause:
     entity:
       integration: house_heating
       domain: climate
+
+set_schedule_skip:
+  name: Изменить разовый пропуск
+  description: Сохранить ключ шага расписания на термостате всего дома. Пустая строка отменяет пропуск.
+  target:
+    entity:
+      integration: house_heating
+      domain: climate
+  fields:
+    event_key:
+      name: Дата и шаг
+      required: true
+      example: "2026-12-17/home_morning"
+      selector:
+        text:
+
+defer_schedule_step:
+  name: Запомнить отложенный шаг
+  description: Сохранить ключ перенесённого шага расписания на термостате всего дома.
+  target:
+    entity:
+      integration: house_heating
+      domain: climate
+  fields:
+    event_key:
+      name: Дата и шаг
+      required: true
+      example: "2026-12-17/home_preheat"
+      selector:
+        text:

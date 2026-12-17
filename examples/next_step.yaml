@@ -1,0 +1,87 @@
+type: custom:button-card
+entity: climate.house_heating_home
+update_timer: 5s
+triggers_update:
+  - sensor.outdoor_temperature
+show_state: false
+show_label: true
+variables:
+  upcoming: |
+    [[[
+      const a = Object.values(states).find(s => s.entity_id.startsWith('automation.') &&
+        s.attributes.friendly_name === 'Климат — ежедневное расписание');
+      if (a?.state !== 'on' || !entity || ['unknown','unavailable'].includes(entity.state)
+          || entity.attributes.schedule_skip === undefined) return null;
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: hass.config.time_zone, hourCycle: 'h23', year:'numeric',
+        month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'
+      }).formatToParts(new Date());
+      const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
+      const date = p.year + '-' + p.month + '-' + p.day;
+      const clock = p.hour + ':' + p.minute;
+      const day = new Date(date + 'T00:00:00Z');
+      const weekday = day.getUTCDay();
+      const street = states['sensor.outdoor_temperature']?.state;
+      const warm = !!street?.trim() && Number.isFinite(Number(street)) && Number(street) >= -1;
+      const pending = entity.attributes.deferred_step === date + '/home_preheat';
+      const steps = [
+        ['05:00','floor1_morning','1-й этаж',26],
+        ['07:30','home_morning','Весь дом',weekday === 0 || weekday === 6 ? 26 : 19],
+        [clock < '16:00' ? (warm ? '17:00' : '16:00') : (pending ? '17:00' : '16:00'),
+          'home_preheat','Весь дом',26],
+        ['17:01','child_bath_evening','Детский санузел',24],
+        ['22:30','floor1_night','1-й этаж',19],
+        ['22:31','child_bath_night','Детский санузел',24]
+      ];
+      const next = steps.find(row => row[0] > clock);
+      const [at,id,zone,temp] = next || steps[0];
+      if (!next) day.setUTCDate(day.getUTCDate()+1);
+      const key = day.toISOString().slice(0,10) + '/' + id;
+      const skipped = entity.attributes.schedule_skip === key;
+      const note = id === 'home_preheat' && clock < '16:00' ? ' · предварительно' : '';
+      return {key, skipped, title: zone + ' · ' + (next ? 'сегодня' : 'завтра') +
+        ' в ' + at + ' · ' + temp + ' °C' + note};
+    ]]]
+name: |
+  [[[
+    const e = variables.upcoming;
+    return e ? e.title : 'Расписание выключено или недоступно';
+  ]]]
+label: |
+  [[[
+    const e = variables.upcoming;
+    return !e ? 'Проверьте автоматизацию и версию интеграции' :
+      e.skipped ? 'Шаг будет пропущен · Отменить пропуск' : 'Пропустить один раз';
+  ]]]
+icon: '[[[ return variables.upcoming?.skipped ? "mdi:calendar-remove" : "mdi:calendar-clock-outline"; ]]]'
+tap_action:
+  action: '[[[ return variables.upcoming ? "call-service" : "none"; ]]]'
+  service: house_heating.set_schedule_skip
+  service_data:
+    entity_id: climate.house_heating_home
+    event_key: '[[[ const e = variables.upcoming; return e && !e.skipped ? e.key : ""; ]]]'
+hold_action:
+  action: none
+styles:
+  card:
+    - border-radius: 20px
+    - padding: 12px
+  grid:
+    - grid-template-areas: '"i n" "i l"'
+    - grid-template-columns: 42px minmax(0,1fr)
+    - row-gap: 5px
+  icon:
+    - width: 25px
+    - color: '[[[ return variables.upcoming?.skipped ? "var(--warning-color)" : "var(--primary-color)"; ]]]'
+  name:
+    - justify-self: start
+    - white-space: normal
+    - text-align: left
+    - font-weight: 600
+    - font-size: 15px
+  label:
+    - justify-self: start
+    - white-space: normal
+    - text-align: left
+    - color: var(--primary-color)
+    - font-size: 14px

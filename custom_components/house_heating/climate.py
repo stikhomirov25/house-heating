@@ -4,6 +4,8 @@ import math
 import time
 from datetime import timedelta, datetime, timezone
 
+import voluptuous as vol
+from homeassistant.components import persistent_notification
 from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode, HVACAction
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import Context, callback
@@ -22,9 +24,19 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entity_platform.async_get_current_platform().async_register_entity_service(
         "cancel_pause", {}, "async_cancel_pause"
     )
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        "set_schedule_skip", {vol.Required("event_key"): vol.All(str, vol.Length(max=80))},
+        "async_set_schedule_skip"
+    )
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        "defer_schedule_step", {vol.Required("event_key"): vol.All(str, vol.Length(max=80))},
+        "async_defer_schedule_step"
+    )
     control = Controller(hass, entry.data, entry.entry_id)
     control.hysteresis = entry.options.get("hysteresis", HYSTERESIS_C)
     saved = await control.store.async_load() or {}
+    control.schedule_skip = saved.get("schedule_skip", "")
+    control.deferred_step = saved.get("deferred_step", "")
     control.targets.update(saved.get("targets", {}))
     control.pause_until = saved.get("pause_until", 0)
     control.active = saved.get("active", False) and saved.get("mapping") == control.mapping
@@ -55,6 +67,9 @@ class Controller:
         self.entities = []
         self.active = False
         self.pause_until = 0
+        self.schedule_skip = ""
+        self.deferred_step = ""
+        self.idle_checks = {}
         self.expected_off = {}
         self.last_command = {}
         self.task = None
@@ -65,7 +80,7 @@ class Controller:
         return outputs(heat, self.rooms, self.floor, self.boiler)
 
     def snapshot(self):
-        return {"mapping": self.mapping, "requests": dict(self.requests), "targets": dict(self.targets), "pause_until": self.pause_until, "active": self.active}
+        return {"schedule_skip": self.schedule_skip, "deferred_step": self.deferred_step, "mapping": self.mapping, "requests": dict(self.requests), "targets": dict(self.targets), "pause_until": self.pause_until, "active": self.active}
 
     def save(self):
         self.store.async_delay_save(self.snapshot, 0)
@@ -110,7 +125,11 @@ class Controller:
     def changed(self, event):
         old, new = (event.data.get(k) for k in ("old_state", "new_state"))
         if not new:
+            if old:
+                self.idle_checks.pop(old.entity_id, None)
             return
+        if new.attributes.get("hvac_action") != "idle" or new.state != "heat":
+            self.idle_checks.pop(new.entity_id, None)
         key = new.entity_id
         if old and (old.state != new.state or old.attributes.get("temperature") != new.attributes.get("temperature")):
             self.last_command.pop(key, None)
@@ -120,6 +139,7 @@ class Controller:
             own = expected and (new.context.id == expected[0] or
                                 (not new.context.user_id and time.monotonic() < expected[1]))
             if not own:
+                self.idle_checks.clear()
                 self.pause_until = time.time() + 1800
                 self.save()
         self.update()
@@ -172,8 +192,32 @@ class Controller:
                 return
             await asyncio.sleep(0)
 
+    def retry_idle(self, key, state):
+        """One retry per five minutes, independently for each radiator."""
+        now = time.monotonic()
+        since, attempts = self.idle_checks.setdefault(key, (now, 0))
+        if now - since < 300 or attempts > 3:
+            return False
+        self.idle_checks[key] = (now, attempts + 1)
+        if attempts < 3:
+            _LOG.info("Повтор команды нагрева %s (%d/3)", key, attempts + 1)
+            return True
+        name = state.attributes.get("friendly_name") or key
+        persistent_notification.async_create(
+            self.hass,
+            f"{name} ({key}) сообщает об ожидании 20 минут при запросе тепла. "
+            "После трёх повторов нагрев не подтверждён. Проверьте связь и клапан.",
+            title="Климат дома · Проверьте радиатор",
+            notification_id=f"house_heating_idle_{key.replace('.', '_')}",
+        )
+        return False
+
     async def apply(self, key, on):
         state = self.hass.states.get(key)
+        if not (on and key not in self.protected and state and state.state == "heat"
+                and state.attributes.get("hvac_action") == "idle"
+                and state.attributes.get("temperature") == state.attributes.get("max_temp")):
+            self.idle_checks.pop(key, None)
         if not state or state.state in INVALID:
             return
         domain = key.split(".")[0]
@@ -196,7 +240,9 @@ class Controller:
                 if target is None:
                     raise ValueError("Границы уставки термоголовки недоступны")
                 if state.attributes.get("temperature") == target:
-                    return
+                    if not (on and state.attributes.get("hvac_action") == "idle"
+                            and self.retry_idle(key, state)):
+                        return
                 service = "set_temperature"
                 data["temperature"] = target
             else:
@@ -267,12 +313,27 @@ class Thermostat(ClimateEntity):
     @property
     def extra_state_attributes(self):
         until = self.control.pause_until
-        return {"pause_until": datetime.fromtimestamp(until, timezone.utc).isoformat() if self.control.paused else None,
+        return {**({"schedule_skip": self.control.schedule_skip, "deferred_step": self.control.deferred_step} if self.key == "home" else {}),
+                "pause_until": datetime.fromtimestamp(until, timezone.utc).isoformat() if self.control.paused else None,
                 "control_active": self.control.active, "hysteresis": self.control.hysteresis}
 
     async def async_set_hvac_mode(self, hvac_mode):
         if hvac_mode != HVACMode.HEAT:
             raise HomeAssistantError("Поддерживается только отопление")
+
+    async def async_set_schedule_skip(self, event_key):
+        if self.key != "home":
+            raise HomeAssistantError("Выберите термостат всего дома")
+        self.control.schedule_skip = event_key
+        self.control.save()
+        self.async_write_ha_state()
+
+    async def async_defer_schedule_step(self, event_key):
+        if self.key != "home":
+            raise HomeAssistantError("Выберите термостат всего дома")
+        self.control.deferred_step = event_key
+        self.control.save()
+        self.async_write_ha_state()
 
     async def async_cancel_pause(self):
         """Resume automatic control without changing targets or activation."""

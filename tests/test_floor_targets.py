@@ -9,6 +9,9 @@ from test_cancel_pause import Controller, NAMESPACE
 class FloorTargetTests(unittest.IsolatedAsyncioTestCase):
     def controller(self, states):
         control = Controller.__new__(Controller)
+        control.idle_checks = {}
+        control.schedule_skip = ""
+        control.deferred_step = ""
         control.protected = {"climate.bath", "climate.child_bath"}
         control.last_command = {}
         control.expected_off = {}
