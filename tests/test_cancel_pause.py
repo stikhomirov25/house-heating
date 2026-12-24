@@ -47,6 +47,8 @@ class CancelPauseTests(unittest.IsolatedAsyncioTestCase):
         control.requests = {"room_1": False}
         control.mapping = {}
         control.rooms = {}
+        control.radiators = {}
+        control.refresh_history = Mock()
         control.boiler = "light.boiler"
         control.entities = []
         control.hysteresis = 1.0

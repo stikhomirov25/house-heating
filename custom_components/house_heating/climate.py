@@ -14,6 +14,7 @@ from homeassistant.helpers import entity_platform
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
+from .energy import History, defer_switch, single_replacement
 from .zones import Room, GROUPS, GROUP_NAMES, average, demands, outputs, HYSTERESIS_C
 
 _LOG = logging.getLogger(__name__)
@@ -39,9 +40,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
     control.deferred_step = saved.get("deferred_step", "")
     control.targets.update(saved.get("targets", {}))
     control.pause_until = saved.get("pause_until", 0)
-    control.active = saved.get("active", False) and saved.get("mapping") == control.mapping
+    previous = saved.get("mapping")
+    control.active = saved.get("active", False) and (
+        previous == control.mapping or single_replacement(previous, control.mapping))
+    await control.init_history(entry)
     if control.active:
         control.requests.update({k: saved.get("requests", {}).get(k) is True for k in control.rooms})
+        if previous != control.mapping:
+            control.save()
     entities = [Thermostat(control, key) for key in GROUPS]
     control.entities = entities
     async_add_entities(entities)
@@ -75,6 +81,60 @@ class Controller:
         self.task = None
         self.revision = 0
         self.closed = False
+        self.radiators = {r: k for k, room in self.rooms.items() for r in room.radiators}
+        self.explicit_until = {}
+        self.last_summary = 0
+        self.shutdown_at = None
+
+    async def init_history(self, entry):
+        self.history_store = Store(self.hass, 1, f"house_heating.radiators.{entry.entry_id}")
+        self.history = History(self.radiators, await self.history_store.async_load() or {}, time.time())
+        self.stats = {}
+        self.refresh_history()
+        entry.async_on_unload(self.hass.bus.async_listen(
+            "house_heating_recovery", self.recovery))
+
+    @callback
+    def recovery(self, event):
+        key = event.data.get("entity_id")
+        if key in self.radiators:
+            self.record(key, "repairs")
+            self.explicit_until[self.radiators[key]] = time.monotonic() + 90
+
+    def record(self, key, kind):
+        self.history.event(key, kind, time.time())
+        self.history_store.async_delay_save(lambda: self.history.rows, 2)
+        self.last_summary = 0
+
+    def refresh_history(self):
+        now = time.time()
+        if 0 <= now - self.last_summary < 60:
+            return
+        self.last_summary = now
+        for key in self.radiators:
+            # Standard Zigbee2MQTT entity naming. Never treat missing data as zero.
+            battery = self.hass.states.get("sensor." + key.split(".", 1)[1] + "_battery")
+            row = self.history.rows[key]
+            try:
+                value = float(battery.state) if battery else None
+            except (TypeError, ValueError):
+                value = None
+            changed = self.history.sample(key, value, now)
+            info = self.history.summary(key, now)
+            self.stats[key] = info
+            loss = info["drop_week"]
+            if loss is not None and loss >= 10 and now - row.get("alert", 0) >= 7 * 86400:
+                state = self.hass.states.get(key)
+                name = state.name if state else key
+                persistent_notification.async_create(
+                    self.hass, f"{name}: за неделю потеряно {loss:g} п. п. заряда. "
+                    "Проверьте батарейки и частоту срабатываний.",
+                    title="Климат дома · Быстрый разряд",
+                    notification_id="radiator_drain_" + key.replace(".", "_"))
+                row["alert"] = now
+                changed = True
+            if changed:
+                self.history_store.async_delay_save(lambda: self.history.rows, 2)
 
     def outputs(self, heat):
         return outputs(heat, self.rooms, self.floor, self.boiler)
@@ -131,6 +191,10 @@ class Controller:
         if new.attributes.get("hvac_action") != "idle" or new.state != "heat":
             self.idle_checks.pop(new.entity_id, None)
         key = new.entity_id
+        if (key in self.radiators and old and old.state != new.state
+                and old.state not in INVALID and new.state not in INVALID
+                and (old.state == "off" or new.state == "off")):
+            self.record(key, "modes")
         if old and (old.state != new.state or old.attributes.get("temperature") != new.attributes.get("temperature")):
             self.last_command.pop(key, None)
         if (self.active and key in self.protected and new.state == "off"
@@ -150,6 +214,7 @@ class Controller:
         self.schedule()
 
     def refresh(self):
+        self.refresh_history()
         self.update_requests()
         for entity in self.entities:
             if entity.hass is not None and entity.entity_id and entity.ready:
@@ -169,12 +234,48 @@ class Controller:
         if self.task:
             self.task.cancel()
 
+    def path_on(self, key):
+        state = self.hass.states.get(key)
+        return bool(state and state.state in ("on", "heat", "heat_cool"))
+
+    def hold(self, key, desired):
+        # Do not freeze any valve unless the boiler relay is confirmed off.
+        boiler = self.hass.states.get(self.boiler)
+        if not boiler or boiler.state not in ("on", "off"):
+            return False
+        if boiler.state == "off":
+            return not desired[self.boiler]
+        if not desired[self.boiler]:
+            # Allow for delayed relay reports, then fall back to normal control.
+            return self.shutdown_at is not None and time.monotonic() - self.shutdown_at < 15
+        state = self.hass.states.get(key)
+        if not state or state.state not in ("heat", "off"):
+            return False
+        if (state.state == "heat") == desired[key]:
+            return False
+        room = self.radiators[key]
+        modes = self.history.rows[key]["modes"]
+        if not modes:
+            return False
+        other = any(on and k not in (key, self.boiler) and self.path_on(k)
+                    for k, on in desired.items())
+        return defer_switch(time.time() - modes[-1], self.targets[room],
+                            self.reading(room), desired[key],
+                            self.explicit_until.get(room, 0) > time.monotonic(), other)
+
     async def run(self):
         while self.active and not self.paused and not self.closed:
             revision = self.revision
             desired = self.outputs(self.heat())
             # Stop the boiler before closing paths; open paths before starting it.
-            order = list(desired) if desired[self.boiler] else [self.boiler, *(k for k in desired if k != self.boiler)]
+            paths = [k for k in desired if k != self.boiler]
+            if desired[self.boiler]:
+                self.shutdown_at = None
+                order = sorted(paths, key=lambda k: not desired[k]) + [self.boiler]
+            else:
+                if self.radiators and self.shutdown_at is None:
+                    self.shutdown_at = time.monotonic()
+                order = [self.boiler, *paths]
             for key in order:
                 if self.paused or self.closed:
                     return
@@ -185,6 +286,14 @@ class Controller:
                         break
                     revision = self.revision
                 try:
+                    if key in self.radiators and self.hold(key, desired):
+                        self.idle_checks.pop(key, None)
+                        continue
+                    if (key == self.boiler and desired[key] and self.radiators
+                            and not self.path_on(key)
+                            and not any(desired[k] and self.path_on(k) for k in paths)):
+                        # Await at least one requested path's mode acknowledgement.
+                        continue
                     await self.apply(key, desired[key])
                 except (HomeAssistantError, ValueError, TypeError) as err:
                     _LOG.warning("Ошибка управления %s: %s", key, err)
@@ -200,6 +309,8 @@ class Controller:
             return False
         self.idle_checks[key] = (now, attempts + 1)
         if attempts < 3:
+            if hasattr(self, "history"):
+                self.record(key, "repairs")
             _LOG.info("Повтор команды нагрева %s (%d/3)", key, attempts + 1)
             return True
         name = state.attributes.get("friendly_name") or key
@@ -313,7 +424,10 @@ class Thermostat(ClimateEntity):
     @property
     def extra_state_attributes(self):
         until = self.control.pause_until
-        return {**({"schedule_skip": self.control.schedule_skip, "deferred_step": self.control.deferred_step} if self.key == "home" else {}),
+        diagnostics = {}
+        if self.key == "home" and hasattr(self.control, "stats"):
+            diagnostics["radiator_stats"] = dict(self.control.stats)
+        return {**diagnostics, **({"schedule_skip": self.control.schedule_skip, "deferred_step": self.control.deferred_step} if self.key == "home" else {}),
                 "pause_until": datetime.fromtimestamp(until, timezone.utc).isoformat() if self.control.paused else None,
                 "control_active": self.control.active, "hysteresis": self.control.hysteresis}
 
@@ -349,6 +463,7 @@ class Thermostat(ClimateEntity):
             raise HomeAssistantError("Для первого запуска задайте температуру всего дома")
         for key in self.members:
             self.control.targets[key] = target
+            self.control.explicit_until[key] = time.monotonic() + 30
         self.control.active = True
         self.control.save()
         self.control.update()
