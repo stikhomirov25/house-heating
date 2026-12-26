@@ -40,12 +40,15 @@ async def async_setup_entry(hass, entry, async_add_entities):
     control.deferred_step = saved.get("deferred_step", "")
     control.targets.update(saved.get("targets", {}))
     control.pause_until = saved.get("pause_until", 0)
+    control.restore_maintenance(saved)
     previous = saved.get("mapping")
     control.active = saved.get("active", False) and (
         previous == control.mapping or single_replacement(previous, control.mapping))
     await control.init_history(entry)
     if control.active:
-        control.requests.update({k: saved.get("requests", {}).get(k) is True for k in control.rooms})
+        control.requests.update({k: k not in control.maintenance
+                                 and saved.get("requests", {}).get(k) is True
+                                 for k in control.rooms})
         if previous != control.mapping:
             control.save()
     entities = [Thermostat(control, key) for key in GROUPS]
@@ -85,6 +88,36 @@ class Controller:
         self.explicit_until = {}
         self.last_summary = 0
         self.shutdown_at = None
+        self.maintenance = set()
+        self.room_outputs = {k: tuple(r.radiators) + ((r.floor_climate,) if r.floor_climate else ())
+                             for k, r in self.rooms.items()}
+
+    def restore_maintenance(self, saved):
+        self.maintenance = set(saved.get("maintenance", ())).intersection(self.rooms)
+
+    def excluded(self, key):
+        return any(key in self.room_outputs[k] for k in self.maintenance)
+
+    def set_maintenance(self, key, enabled):
+        if enabled == (key in self.maintenance):
+            return
+        if enabled:
+            self.maintenance.add(key)
+        else:
+            self.maintenance.remove(key)
+        self.requests[key] = False
+        self.explicit_until[key] = time.monotonic() + 30
+        for entity in self.room_outputs[key]:
+            self.idle_checks.pop(entity, None)
+            self.last_command.pop(entity, None)
+            self.expected_off.pop(entity, None)
+            if enabled and entity in self.radiators:
+                for prefix in ("house_heating_idle_", "radiator_drain_"):
+                    persistent_notification.async_dismiss(
+                        self.hass, prefix + entity.replace(".", "_"))
+        self.last_summary = 0
+        self.save()
+        self.update()
 
     async def init_history(self, entry):
         self.history_store = Store(self.hass, 1, f"house_heating.radiators.{entry.entry_id}")
@@ -97,7 +130,7 @@ class Controller:
     @callback
     def recovery(self, event):
         key = event.data.get("entity_id")
-        if key in self.radiators:
+        if key in self.radiators and not self.excluded(key):
             self.record(key, "repairs")
             self.explicit_until[self.radiators[key]] = time.monotonic() + 90
 
@@ -112,6 +145,8 @@ class Controller:
             return
         self.last_summary = now
         for key in self.radiators:
+            if self.excluded(key):
+                continue
             # Standard Zigbee2MQTT entity naming. Never treat missing data as zero.
             battery = self.hass.states.get("sensor." + key.split(".", 1)[1] + "_battery")
             row = self.history.rows[key]
@@ -137,10 +172,13 @@ class Controller:
                 self.history_store.async_delay_save(lambda: self.history.rows, 2)
 
     def outputs(self, heat):
-        return outputs(heat, self.rooms, self.floor, self.boiler)
+        # A disconnected actuator must receive neither an open nor a close command.
+        effective = {k: v and k not in self.maintenance for k, v in heat.items()}
+        wanted = outputs(effective, self.rooms, self.floor, self.boiler)
+        return {key: on for key, on in wanted.items() if not self.excluded(key)}
 
     def snapshot(self):
-        return {"schedule_skip": self.schedule_skip, "deferred_step": self.deferred_step, "mapping": self.mapping, "requests": dict(self.requests), "targets": dict(self.targets), "pause_until": self.pause_until, "active": self.active}
+        return {"maintenance": sorted(self.maintenance), "schedule_skip": self.schedule_skip, "deferred_step": self.deferred_step, "mapping": self.mapping, "requests": dict(self.requests), "targets": dict(self.targets), "pause_until": self.pause_until, "active": self.active}
 
     def save(self):
         self.store.async_delay_save(self.snapshot, 0)
@@ -161,7 +199,8 @@ class Controller:
         return average(values)
 
     def heat(self):
-        return demands(self.targets, {k: self.reading(k) for k in self.rooms}, self.requests, self.hysteresis)
+        readings = {k: None if k in self.maintenance else self.reading(k) for k in self.rooms}
+        return demands(self.targets, readings, self.requests, self.hysteresis)
 
     def update_requests(self):
         if not self.active:
@@ -171,7 +210,9 @@ class Controller:
         # Missing sensors suppress output. Keep the last latch through startup
         # so a sensor returning inside the band resumes its previous cycle.
         for key, temperature in readings.items():
-            if temperature is None:
+            if key in self.maintenance:
+                next_requests[key] = False
+            elif temperature is None:
                 next_requests[key] = self.requests[key]
         if self.requests != next_requests:
             self.requests = next_requests
@@ -191,6 +232,8 @@ class Controller:
         if new.attributes.get("hvac_action") != "idle" or new.state != "heat":
             self.idle_checks.pop(new.entity_id, None)
         key = new.entity_id
+        if self.excluded(key):
+            return
         if (key in self.radiators and old and old.state != new.state
                 and old.state not in INVALID and new.state not in INVALID
                 and (old.state == "off" or new.state == "off")):
@@ -397,6 +440,9 @@ class Thermostat(ClimateEntity):
         self.control = control
         self.key = key
         self.members = GROUPS[key]
+        if key in control.rooms:
+            self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
+            self._attr_preset_modes = ["none", "Ремонт"]
         self.entity_id = f"climate.house_heating_{key}"
         self._attr_unique_id = f"house_heating_{key}"
         self._attr_name = control.rooms[key].name if key in control.rooms else GROUP_NAMES[key]
@@ -411,8 +457,20 @@ class Thermostat(ClimateEntity):
         return average(self.control.reading(k) for k in self.members)
 
     @property
+    def preset_mode(self):
+        if self.key in self.control.rooms:
+            return "Ремонт" if self.key in self.control.maintenance else "none"
+        return None
+
+    async def async_set_preset_mode(self, preset_mode):
+        if self.key not in self.control.rooms or preset_mode not in ("none", "Ремонт"):
+            raise HomeAssistantError("Выберите отдельную комнату и режим")
+        self.control.set_maintenance(self.key, preset_mode == "Ремонт")
+
+    @property
     def target_temperature(self):
-        return average(self.control.targets[k] for k in self.members)
+        active = [k for k in self.members if k not in self.control.maintenance]
+        return average(self.control.targets[k] for k in (active or self.members))
 
     @property
     def hvac_action(self):
@@ -424,12 +482,15 @@ class Thermostat(ClimateEntity):
     @property
     def extra_state_attributes(self):
         until = self.control.pause_until
-        diagnostics = {}
+        disabled = self.key in self.control.maintenance
+        diagnostics = {"maintenance": disabled}
+        if self.key == "home":
+            diagnostics["maintenance_rooms"] = sorted(self.control.maintenance)
         if self.key == "home" and hasattr(self.control, "stats"):
             diagnostics["radiator_stats"] = dict(self.control.stats)
         return {**diagnostics, **({"schedule_skip": self.control.schedule_skip, "deferred_step": self.control.deferred_step} if self.key == "home" else {}),
                 "pause_until": datetime.fromtimestamp(until, timezone.utc).isoformat() if self.control.paused else None,
-                "control_active": self.control.active, "hysteresis": self.control.hysteresis}
+                "control_active": self.control.active and not disabled, "hysteresis": self.control.hysteresis}
 
     async def async_set_hvac_mode(self, hvac_mode):
         if hvac_mode != HVACMode.HEAT:
@@ -462,6 +523,8 @@ class Thermostat(ClimateEntity):
         if not self.control.active and self.key != "home":
             raise HomeAssistantError("Для первого запуска задайте температуру всего дома")
         for key in self.members:
+            if key in self.control.maintenance:
+                continue
             self.control.targets[key] = target
             self.control.explicit_until[key] = time.monotonic() + 30
         self.control.active = True

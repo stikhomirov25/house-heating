@@ -46,6 +46,7 @@ class CancelPauseTests(unittest.IsolatedAsyncioTestCase):
         control.targets = {"room_1": 23.0}
         control.requests = {"room_1": False}
         control.mapping = {}
+        control.maintenance = set()
         control.rooms = {}
         control.radiators = {}
         control.refresh_history = Mock()
