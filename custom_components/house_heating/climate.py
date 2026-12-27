@@ -39,8 +39,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     control.schedule_skip = saved.get("schedule_skip", "")
     control.deferred_step = saved.get("deferred_step", "")
     control.targets.update(saved.get("targets", {}))
-    control.pause_until = saved.get("pause_until", 0)
     control.restore_maintenance(saved)
+    control.restore_pauses(saved)
     previous = saved.get("mapping")
     control.active = saved.get("active", False) and (
         previous == control.mapping or single_replacement(previous, control.mapping))
@@ -76,6 +76,10 @@ class Controller:
         self.entities = []
         self.active = False
         self.pause_until = 0
+        self.floor_pauses = {}
+        self.pending_off = {}
+        self.floor_keys = {"floor1": self.floor, **{
+            k: r.floor_climate for k, r in self.rooms.items() if r.floor_climate}}
         self.schedule_skip = ""
         self.deferred_step = ""
         self.idle_checks = {}
@@ -95,6 +99,38 @@ class Controller:
     def restore_maintenance(self, saved):
         self.maintenance = set(saved.get("maintenance", ())).intersection(self.rooms)
 
+    def restore_pauses(self, saved):
+        self.pause_until = saved.get("pause_until", 0)
+        now = time.time()
+        self.floor_pauses = {key: until for key, until in saved.get("floor_pauses", {}).items()
+                             if key in self.floor_keys.values() and until > now
+                             and not self.excluded(key)}
+
+    def begin_pause(self, key, since):
+        self.pending_off.pop(key, None)
+        if key == self.boiler:
+            self.idle_checks.clear()
+            self.pause_until = since + 1800
+        else:
+            self.floor_pauses[key] = since + 1800
+        self.save()
+
+    def check_pauses(self):
+        now = time.time()
+        for key, since in list(self.pending_off.items()):
+            state = self.hass.states.get(key)
+            if not state or state.state != "off" or self.excluded(key):
+                self.pending_off.pop(key)
+            elif now - since >= 30:
+                self.begin_pause(key, since)
+        for key, until in list(self.floor_pauses.items()):
+            if now >= until:
+                del self.floor_pauses[key]
+                self.save()
+
+    def blocked_floor(self, key):
+        return key in self.pending_off or key in self.floor_pauses
+
     def excluded(self, key):
         return any(key in self.room_outputs[k] for k in self.maintenance)
 
@@ -108,6 +144,8 @@ class Controller:
         self.requests[key] = False
         self.explicit_until[key] = time.monotonic() + 30
         for entity in self.room_outputs[key]:
+            self.pending_off.pop(entity, None)
+            self.floor_pauses.pop(entity, None)
             self.idle_checks.pop(entity, None)
             self.last_command.pop(entity, None)
             self.expected_off.pop(entity, None)
@@ -175,10 +213,15 @@ class Controller:
         # A disconnected actuator must receive neither an open nor a close command.
         effective = {k: v and k not in self.maintenance for k, v in heat.items()}
         wanted = outputs(effective, self.rooms, self.floor, self.boiler)
-        return {key: on for key, on in wanted.items() if not self.excluded(key)}
+        return {key: on for key, on in wanted.items()
+                if not self.excluded(key) and not self.blocked_floor(key)}
 
     def snapshot(self):
-        return {"maintenance": sorted(self.maintenance), "schedule_skip": self.schedule_skip, "deferred_step": self.deferred_step, "mapping": self.mapping, "requests": dict(self.requests), "targets": dict(self.targets), "pause_until": self.pause_until, "active": self.active}
+        return {"maintenance": sorted(self.maintenance), "schedule_skip": self.schedule_skip,
+                "deferred_step": self.deferred_step, "mapping": self.mapping,
+                "requests": dict(self.requests), "targets": dict(self.targets),
+                "pause_until": self.pause_until, "floor_pauses": dict(self.floor_pauses),
+                "active": self.active}
 
     def save(self):
         self.store.async_delay_save(self.snapshot, 0)
@@ -200,7 +243,16 @@ class Controller:
 
     def heat(self):
         readings = {k: None if k in self.maintenance else self.reading(k) for k in self.rooms}
-        return demands(self.targets, readings, self.requests, self.hysteresis)
+        heat = demands(self.targets, readings, self.requests, self.hysteresis)
+        # A paused floor cannot call for boiler heat by itself. A separate
+        # radiator in the same room must still be able to request heat.
+        for k, room in self.rooms.items():
+            paths = [room.floor_climate] if room.floor_climate else []
+            if k in GROUPS["floor1"]:
+                paths.append(self.floor)
+            if not room.radiators and paths and all(self.blocked_floor(p) for p in paths):
+                heat[k] = False
+        return heat
 
     def update_requests(self):
         if not self.active:
@@ -228,10 +280,13 @@ class Controller:
         if not new:
             if old:
                 self.idle_checks.pop(old.entity_id, None)
+                self.pending_off.pop(old.entity_id, None)
             return
         if new.attributes.get("hvac_action") != "idle" or new.state != "heat":
             self.idle_checks.pop(new.entity_id, None)
         key = new.entity_id
+        if new.state != "off":
+            self.pending_off.pop(key, None)
         if self.excluded(key):
             return
         if (key in self.radiators and old and old.state != new.state
@@ -246,13 +301,20 @@ class Controller:
             own = expected and (new.context.id == expected[0] or
                                 (not new.context.user_id and time.monotonic() < expected[1]))
             if not own:
-                self.idle_checks.clear()
-                self.pause_until = time.time() + 1800
-                self.save()
+                if new.context.user_id:
+                    self.begin_pause(key, time.time())
+                elif key not in self.floor_pauses and not (key == self.boiler and self.paused):
+                    # Do not undo a physical switch-off during confirmation.
+                    # A transient off report followed by heat/on cancels it.
+                    self.pending_off[key] = time.time()
         self.update()
 
     @callback
     def tick(self, now):
+        if self.pending_off or self.floor_pauses:
+            self.check_pauses()
+            self.update()
+            return
         self.refresh()
         self.schedule()
 
@@ -307,7 +369,8 @@ class Controller:
                             self.explicit_until.get(room, 0) > time.monotonic(), other)
 
     async def run(self):
-        while self.active and not self.paused and not self.closed:
+        while (self.active and not self.paused and not self.closed
+               and self.boiler not in self.pending_off):
             revision = self.revision
             desired = self.outputs(self.heat())
             # Stop the boiler before closing paths; open paths before starting it.
@@ -320,7 +383,7 @@ class Controller:
                     self.shutdown_at = time.monotonic()
                 order = [self.boiler, *paths]
             for key in order:
-                if self.paused or self.closed:
+                if self.paused or self.closed or self.boiler in self.pending_off:
                     return
                 if revision != self.revision:
                     # Device acknowledgements can arrive during a blocking call.
@@ -486,6 +549,15 @@ class Thermostat(ClimateEntity):
         diagnostics = {"maintenance": disabled}
         if self.key == "home":
             diagnostics["maintenance_rooms"] = sorted(self.control.maintenance)
+            diagnostics["floor_pauses"] = {
+                zone: datetime.fromtimestamp(self.control.floor_pauses[key], timezone.utc).isoformat()
+                for zone, key in self.control.floor_keys.items() if key in self.control.floor_pauses}
+        floor = self.control.floor_keys.get(self.key)
+        if floor:
+            local = self.control.floor_pauses.get(floor)
+            diagnostics["floor_pause_until"] = (
+                datetime.fromtimestamp(local, timezone.utc).isoformat() if local else None)
+            diagnostics["floor_control_blocked"] = self.control.blocked_floor(floor)
         if self.key == "home" and hasattr(self.control, "stats"):
             diagnostics["radiator_stats"] = dict(self.control.stats)
         return {**diagnostics, **({"schedule_skip": self.control.schedule_skip, "deferred_step": self.control.deferred_step} if self.key == "home" else {}),
@@ -512,7 +584,15 @@ class Thermostat(ClimateEntity):
 
     async def async_cancel_pause(self):
         """Resume automatic control without changing targets or activation."""
-        self.control.pause_until = 0
+        if self.key == "home":
+            self.control.pause_until = 0
+            self.control.pending_off.pop(self.control.boiler, None)
+        elif self.key in self.control.floor_keys:
+            floor = self.control.floor_keys[self.key]
+            self.control.floor_pauses.pop(floor, None)
+            self.control.pending_off.pop(floor, None)
+        else:
+            raise HomeAssistantError("Выберите весь дом, первый этаж или комнату с тёплым полом")
         self.control.save()
         self.control.update()
 

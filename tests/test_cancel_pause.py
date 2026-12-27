@@ -36,6 +36,7 @@ class CancelPauseTests(unittest.IsolatedAsyncioTestCase):
     def controller(self, active=True):
         control = Controller.__new__(Controller)
         control.idle_checks = {}
+        control.pending_off, control.floor_pauses, control.floor_keys = {}, {}, {}
         control.schedule_skip = ""
         control.deferred_step = ""
         control.active = active

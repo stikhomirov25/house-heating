@@ -22,6 +22,7 @@ class Savings(unittest.IsolatedAsyncioTestCase):
         c.reading = lambda room: 21.1 if room == "x" else 19.8
         c.active, c.closed, c.pause_until, c.revision = True, False, 0, 0
         c.boiler = "relay"
+        c.pending_off = {}
         c.heat = lambda: self.desired
         c.outputs = lambda x: x
         c.apply = AsyncMock()

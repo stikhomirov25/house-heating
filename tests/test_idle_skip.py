@@ -57,6 +57,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_skip_and_deferral_do_not_change_heating(self):
         c = self.c
         c.maintenance = set()
+        c.floor_pauses = {}
         c.rooms, c.mapping, c.requests = {}, {}, {}
         c.active, c.pause_until, c.targets = True, 0, {"room_1":25}
         c.schedule_skip = c.deferred_step = ""
